@@ -42,9 +42,20 @@ class TelegramManager:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
+    def _loop_ativo(self) -> bool:
+        if self.loop is None or self.loop.is_closed():
+            return False
+        if self.loop.is_running():
+            return True
+        return bool(getattr(self, "_thread", None) and self._thread.is_alive())
+
     def _run(self, coro):
         """Envia coroutine para o loop e retorna Future.
         Mantém a task referenciada até terminar; sem isso o GC pode destruí-la no meio (ex.: connect)."""
+        if not self._loop_ativo():
+            coro.close()
+            raise RuntimeError("Loop do Telegram não está ativo.")
+
         async def _keep():
             task = asyncio.current_task()
             self._tasks.add(task)

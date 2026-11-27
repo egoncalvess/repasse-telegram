@@ -462,3 +462,189 @@ def test_fase3_contas_e_afiliados():
     )
     assert r_teste.status_code == 200
     assert "tag=minhatag-20" in r_teste.text
+
+
+# ── Etapa 1: Ligação Web ↔ Motor (W1, W2, W4, W5) ────────────────────────────
+
+class _FakeTelegramManager:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+        self.bot = None
+        self.clients = {}
+        self._pending = {}
+        self.chamadas = []
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def _run(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    def encerrar(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._thread.join(timeout=2)
+        self.loop.close()
+
+    def get_creds(self):
+        api_id = db.get_config("api_id")
+        api_hash = db.get_config("api_hash")
+        if not api_id or not api_hash:
+            raise ValueError("Configure API ID e API Hash em Configurações → API Telegram.")
+        return int(api_id), api_hash
+
+    async def _connect(self, conta_id: int, api_id: int, api_hash: str, session: str, phone: str):
+        assert asyncio.get_running_loop() is self.loop
+        assert threading.current_thread() is self._thread
+        self.chamadas.append(("connect", conta_id, api_id, api_hash, phone))
+        self._pending[conta_id] = (object(), phone)
+        return "needs_code"
+
+    async def _sign_in(self, conta_id: int, code: str, password: str = None):
+        assert asyncio.get_running_loop() is self.loop
+        assert threading.current_thread() is self._thread
+        self.chamadas.append(("sign_in", conta_id, code, password))
+        self._pending.pop(conta_id, None)
+        self.clients[conta_id] = object()
+        return "sessao-fake"
+
+    async def _disconnect(self, conta_id: int):
+        assert asyncio.get_running_loop() is self.loop
+        assert threading.current_thread() is self._thread
+        self.chamadas.append(("disconnect", conta_id))
+        self.clients.pop(conta_id, None)
+
+
+def test_w1_w4_contas_credenciais_e_execucao_no_loop_do_motor(monkeypatch):
+    import asyncio
+    import threading
+    import telegram_manager as tm_mod
+
+    # Disponibilizar asyncio e threading para _FakeTelegramManager (definido no escopo do módulo)
+    globals().setdefault("asyncio", asyncio)
+    globals().setdefault("threading", threading)
+
+    fake_tm = _FakeTelegramManager()
+    monkeypatch.setattr(tm_mod, "telegram_manager", fake_tm)
+    try:
+        client = _cliente_autenticado()
+        csrf = _extrair_csrf(client.get("/contas").text)
+
+        # W1: sem credenciais -> 303 com erro amigável (nunca 500) e sem criar conta no banco
+        r_sem_cred = client.post(
+            "/contas/solicitar",
+            data={"telefone": "+5511999998888", "apelido": "Chip 1", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert r_sem_cred.status_code == 303
+        assert "erro=" in r_sem_cred.headers["location"]
+        assert db.listar_contas() == []
+        assert fake_tm.chamadas == []
+
+        # Com credenciais reais salvas -> chama _connect com (api_id: int, api_hash: str) no loop de tm
+        db.set_config("api_id", "991234")
+        db.set_config("api_hash", "hash_secreto_32chars_0123456789ab")
+
+        r_ok = client.post(
+            "/contas/solicitar",
+            data={"telefone": "+5511999998888", "apelido": "Chip 1", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert r_ok.status_code == 303
+        assert "msg=" in r_ok.headers["location"]
+        contas = db.listar_contas()
+        assert len(contas) == 1
+        cid = contas[0]["id"]
+        assert fake_tm.chamadas[-1] == ("connect", cid, 991234, "hash_secreto_32chars_0123456789ab", "+5511999998888")
+        assert isinstance(fake_tm.chamadas[-1][2], int)
+
+        # Confirmar código -> executa _sign_in no loop de tm
+        r_conf = client.post(
+            "/contas/confirmar",
+            data={"conta_id": str(cid), "codigo": "12345", "senha_2fa": "", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert r_conf.status_code == 303
+        assert "msg=" in r_conf.headers["location"]
+        assert fake_tm.chamadas[-1] == ("sign_in", cid, "12345", None)
+
+        # Desconectar e remover -> executam _disconnect no loop de tm
+        r_desc = client.post(f"/contas/{cid}/desconectar", data={"csrf_token": csrf}, follow_redirects=False)
+        assert r_desc.status_code == 303
+        assert fake_tm.chamadas[-1] == ("disconnect", cid)
+
+        r_rem = client.post(f"/contas/{cid}/remover", data={"csrf_token": csrf}, follow_redirects=False)
+        assert r_rem.status_code == 303
+        assert fake_tm.chamadas[-1] == ("disconnect", cid)
+        assert db.listar_contas() == []
+    finally:
+        fake_tm.encerrar()
+
+    # Loop inativo/fechado não trava nem dá 500 -> redireciona 303 com erro
+    r_inativo = client.post(
+        "/contas/confirmar",
+        data={"conta_id": "1", "codigo": "12345", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert r_inativo.status_code == 303
+    assert "erro=" in r_inativo.headers["location"]
+
+
+def test_w5_repasses_web_acionam_motor_e_radar(monkeypatch):
+    import telegram_manager as tm_mod
+
+    eventos = []
+    monkeypatch.setattr(tm_mod.telegram_manager, "iniciar_repasse", lambda rid: eventos.append(("iniciar", rid)))
+    monkeypatch.setattr(tm_mod.telegram_manager, "parar_repasse", lambda rid, cid: eventos.append(("parar", rid, cid)))
+    monkeypatch.setattr(tm_mod.telegram_manager, "atualizar_radar", lambda cid=None: eventos.append(("radar", cid)))
+
+    conta_id = db.adicionar_conta("+5511988887777", "Principal", "telegram")
+    client = _cliente_autenticado()
+    csrf = _extrair_csrf(client.get("/repasses").text)
+
+    # Criar repasse -> iniciar_repasse + atualizar_radar
+    r_create = client.post(
+        "/repasses",
+        data={"nome": "Repasse Spy", "origens": "@origem1", "destinos": "@destino1", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert r_create.status_code == 303
+    rid = db.listar_repasses()[0]["id"]
+    assert eventos == [("iniciar", rid), ("radar", conta_id)]
+
+    # Toggle para pausar -> parar_repasse + atualizar_radar
+    eventos.clear()
+    r_pausa = client.post(f"/repasses/{rid}/toggle", data={"csrf_token": csrf}, follow_redirects=False)
+    assert r_pausa.status_code == 303
+    assert eventos == [("parar", rid, conta_id), ("radar", conta_id)]
+
+    # Toggle para reativar -> iniciar_repasse + atualizar_radar
+    eventos.clear()
+    r_ativa = client.post(f"/repasses/{rid}/toggle", data={"csrf_token": csrf}, follow_redirects=False)
+    assert r_ativa.status_code == 303
+    assert eventos == [("iniciar", rid), ("radar", conta_id)]
+
+    # Remover -> parar_repasse + atualizar_radar
+    eventos.clear()
+    r_rem = client.post(f"/repasses/{rid}/remover", data={"csrf_token": csrf}, follow_redirects=False)
+    assert r_rem.status_code == 303
+    assert eventos == [("parar", rid, conta_id), ("radar", conta_id)]
+    assert db.get_repasse(rid) is None
+
+
+def test_w2_config_exibe_credenciais_reais_mascaradas():
+    db.set_config("api_id", "991234")
+    db.set_config("api_hash", "abcdef1234567890abcdef1234567890")
+    db.set_config("bot_token", "123456789:AAABBBCCCDDDEEEFFFGGGHHH")
+
+    client = _cliente_autenticado()
+    r = client.get("/config")
+    assert r.status_code == 200
+    assert "••••1234" in r.text
+    assert "••••••••7890" in r.text
+    assert "••••••••GGGHHH" in r.text
+    assert "991234" not in r.text
+    assert "abcdef1234567890abcdef1234567890" not in r.text
+    assert "123456789:AAABBBCCCDDDEEEFFFGGGHHH" not in r.text

@@ -96,6 +96,19 @@ def _status_motor() -> dict:
     }
 
 
+async def _executar_no_motor(tm, coro):
+    """Executa uma corrotina Telethon no loop do TelegramManager sem bloquear o Uvicorn."""
+    loop = getattr(tm, "loop", None)
+    if loop is None or (hasattr(loop, "is_closed") and loop.is_closed()):
+        coro.close()
+        raise RuntimeError("Motor do Telegram não está ativo.")
+    thread = getattr(tm, "_thread", None)
+    if hasattr(loop, "is_running") and not loop.is_running() and not (thread and thread.is_alive()):
+        coro.close()
+        raise RuntimeError("Motor do Telegram não está ativo.")
+    return await asyncio.wrap_future(tm._run(coro))
+
+
 def _sessao_ou_redirect(request: Request):
     """Retorna (payload_sessao, None) se autenticado, ou (None, Response) para redirecionar/bloquear."""
     if not auth.tem_senha_web():
@@ -917,6 +930,8 @@ async def criar_repasse_web(
         await asyncio.to_thread(
             db.set_destinos, rid, [{"grupo_id": d, "grupo_nome": d} for d in lista_destinos]
         )
+    tm.iniciar_repasse(rid)
+    tm.atualizar_radar(conta_id)
     return RedirectResponse("/repasses?msg=Repasse+adicionado+com+sucesso.", status_code=303)
 
 
@@ -930,6 +945,12 @@ async def toggle_repasse_web(repasse_id: int, request: Request, csrf_token: str 
     if r:
         novo = 0 if r.get("ativo") else 1
         await asyncio.to_thread(db.toggle_repasse, repasse_id, novo)
+        from telegram_manager import telegram_manager as tm
+        if novo:
+            tm.iniciar_repasse(repasse_id)
+        else:
+            tm.parar_repasse(repasse_id, r.get("conta_id"))
+        tm.atualizar_radar(r.get("conta_id"))
     return RedirectResponse("/repasses", status_code=303)
 
 
@@ -939,7 +960,12 @@ async def remover_repasse_web(repasse_id: int, request: Request, csrf_token: str
     if resp is not None:
         return resp
     _exigir_csrf(request, payload, csrf_token)
-    await asyncio.to_thread(db.remover_repasse, repasse_id)
+    r = await asyncio.to_thread(db.get_repasse, repasse_id)
+    if r:
+        from telegram_manager import telegram_manager as tm
+        tm.parar_repasse(repasse_id, r.get("conta_id"))
+        await asyncio.to_thread(db.remover_repasse, repasse_id)
+        tm.atualizar_radar(r.get("conta_id"))
     return RedirectResponse("/repasses?msg=Repasse+removido.", status_code=303)
 
 
@@ -958,9 +984,9 @@ async def pagina_config(
         "piloto_intervalo_minutos": db.get_config("piloto_intervalo_minutos", "30"),
         "piloto_auto_aprovar": db.get_config("piloto_auto_aprovar", "0"),
     }
-    api_id = str(db.get_config("telegram_api_id") or "").strip()
-    api_hash = str(db.get_config("telegram_api_hash") or "").strip()
-    bot_token = str(db.get_config("telegram_bot_token") or "").strip()
+    api_id = str(db.get_config("api_id") or "").strip()
+    api_hash = str(db.get_config("api_hash") or "").strip()
+    bot_token = str(db.get_config("bot_token") or "").strip()
     creds_mascaradas = {
         "api_id": f"••••{api_id[-4:]}" if len(api_id) > 4 else ("••••" if api_id else "Não configurado"),
         "api_hash": f"••••••••{api_hash[-4:]}" if len(api_hash) > 4 else ("••••" if api_hash else "Não configurado"),
@@ -1095,13 +1121,14 @@ async def solicitar_codigo_conta(
         return RedirectResponse("/contas?erro=Informe+o+n%C3%BAmero+de+telefone.", status_code=303)
 
     from telegram_manager import telegram_manager as tm
-    creds = tm.get_creds()
-    if not creds.get("api_id") or not creds.get("api_hash"):
-        return RedirectResponse("/contas?erro=Configure+telegram_api_id+e+telegram_api_hash+antes+de+conectar.", status_code=303)
+    try:
+        api_id, api_hash = tm.get_creds()
+    except ValueError as e:
+        return RedirectResponse(f"/contas?{urlencode({'erro': str(e)[:200]})}", status_code=303)
 
     conta_id = await asyncio.to_thread(db.adicionar_conta, tel, ap, "telegram")
     try:
-        res = await tm._connect(conta_id, int(creds["api_id"]), creds["api_hash"], "", tel)
+        res = await _executar_no_motor(tm, tm._connect(conta_id, int(api_id), api_hash, "", tel))
         if res == "needs_code":
             return RedirectResponse("/contas?msg=C%C3%B3digo+enviado+ao+Telegram.+Digite-o+abaixo.", status_code=303)
         return RedirectResponse("/contas?msg=Conta+conectada+com+sucesso.", status_code=303)
@@ -1127,7 +1154,7 @@ async def confirmar_codigo_conta(
 
     from telegram_manager import telegram_manager as tm
     try:
-        await tm._sign_in(conta_id, cod, senha_2fa.strip() or None)
+        await _executar_no_motor(tm, tm._sign_in(conta_id, cod, senha_2fa.strip() or None))
         return RedirectResponse("/contas?msg=Conta+autenticada+e+conectada+com+sucesso.", status_code=303)
     except Exception as e:
         return RedirectResponse(f"/contas?{urlencode({'erro': str(e)[:200]})}", status_code=303)
@@ -1140,7 +1167,10 @@ async def desconectar_conta_web(conta_id: int, request: Request, csrf_token: str
         return resp
     _exigir_csrf(request, payload, csrf_token)
     from telegram_manager import telegram_manager as tm
-    await tm._disconnect(conta_id)
+    try:
+        await _executar_no_motor(tm, tm._disconnect(conta_id))
+    except Exception as e:
+        return RedirectResponse(f"/contas?{urlencode({'erro': str(e)[:200]})}", status_code=303)
     return RedirectResponse("/contas?msg=Conta+desconectada.", status_code=303)
 
 
@@ -1151,7 +1181,10 @@ async def remover_conta_web(conta_id: int, request: Request, csrf_token: str = F
         return resp
     _exigir_csrf(request, payload, csrf_token)
     from telegram_manager import telegram_manager as tm
-    await tm._disconnect(conta_id)
+    try:
+        await _executar_no_motor(tm, tm._disconnect(conta_id))
+    except Exception as e:
+        return RedirectResponse(f"/contas?{urlencode({'erro': str(e)[:200]})}", status_code=303)
     await asyncio.to_thread(db.remover_conta, conta_id)
     return RedirectResponse("/contas?msg=Conta+removida.", status_code=303)
 
